@@ -13,7 +13,23 @@ function findEnv(re) {
 function conn() {
   const u = findEnv(/(KV_REST_API_URL|UPSTASH_REDIS_REST_URL|REDIS_REST_URL)$/);
   const t = findEnv(/(KV_REST_API_TOKEN|UPSTASH_REDIS_REST_TOKEN|REDIS_REST_TOKEN)$/);
-  return { url: u && u.value, token: t && t.value, urlName: u && u.name, tokenName: t && t.name };
+  if (u && t) return { mode: 'rest', url: u.value, token: t.value, urlName: u.name, tokenName: t.name };
+  const r = findEnv(/(^|_)(REDIS_URL|KV_URL)$/);
+  if (r) return { mode: 'tcp', tcp: r.value, urlName: r.name, tokenName: null };
+  return { mode: null, urlName: null, tokenName: null };
+}
+
+/* Koneksi langsung (redis://...) dipakai bila database hanya memberi REDIS_URL. Dipakai ulang antar permintaan. */
+let tcp = null;
+async function tcpClient(url) {
+  if (!tcp) {
+    const { createClient } = require('redis');
+    const client = createClient({ url: url, socket: { connectTimeout: 8000, reconnectStrategy: function (n) { return n > 3 ? new Error('Gagal tersambung ke database') : 200; } } });
+    client.on('error', function (e) { console.error('redis:', e && e.message); });
+    tcp = { client: client, ready: client.connect() };
+  }
+  try { await tcp.ready; } catch (e) { tcp = null; throw e; }
+  return tcp.client;
 }
 
 const K = {
@@ -33,6 +49,10 @@ const IMG = /^data:image\/(png|jpe?g|webp|gif);base64,/;
 
 async function redis(cmd) {
   const c = conn();
+  if (c.mode === 'tcp') {
+    const cl = await tcpClient(c.tcp);
+    return cl.sendCommand(cmd.map(String));
+  }
   const r = await fetch(c.url, {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + c.token, 'Content-Type': 'application/json' },
@@ -104,9 +124,9 @@ module.exports = async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   const c = conn();
   if (req.method === 'GET' && req.query && req.query.diag) {
-    return res.status(200).json({ api: 'ok', url: c.urlName || null, token: c.tokenName || null, ready: !!(c.url && c.token) });
+    return res.status(200).json({ api: 'ok', mode: c.mode, url: c.urlName || null, token: c.tokenName || null, ready: !!c.mode });
   }
-  if (!c.url || !c.token) return res.status(503).json({ error: 'Database belum terhubung' });
+  if (!c.mode) return res.status(503).json({ error: 'Database belum terhubung' });
   try {
     if (req.method === 'GET') return res.status(200).json(await readPublic());
     if (req.method !== 'POST') return res.status(405).json({ error: 'Metode tidak didukung' });
